@@ -1,0 +1,160 @@
+name: CD
+
+# Continuous Delivery.
+#
+#   push to main      -> deploy to STAGING -> smoke tests
+#   manual / approval -> deploy to PRODUCTION (gated by GitHub Environment)
+#
+# Production promotion is guarded by the `production` Environment's required
+# reviewers (Settings -> Environments -> production -> Required reviewers).
+# That is the human-in-the-loop approval gate (PRD HL-03 / INT-01) — the job
+# below will pause and wait for a reviewer to approve before it runs.
+#
+# Image tags are pinned to the commit SHA so staging and production deploy the
+# exact artifact that CI built and pushed to GHCR.
+
+on:
+  # Auto-deploy to staging after a merge to main.
+  push:
+    branches: [main]
+  # Manual production promotion (choose the SHA that already passed CI + staging).
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy to production (default: current SHA)"
+        required: false
+        type: string
+
+concurrency:
+  # Never let two deploys of the same environment race each other.
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  REGISTRY: ghcr.io
+  BACKEND_IMAGE: ghcr.io/${{ github.repository }}/backend
+  FRONTEND_IMAGE: ghcr.io/${{ github.repository }}/frontend
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # STAGING  — runs automatically on push to main.
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy to staging
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://staging.governance.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve image tag
+        id: tag
+        run: echo "tag=sha-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure kubectl
+        uses: azure/k8s-set-context@v4
+        with:
+          method: kubeconfig
+          kubeconfig: ${{ secrets.STAGING_KUBECONFIG }}
+
+      - name: Roll out new images
+        run: |
+          kubectl -n governance-staging set image deployment/api \
+            api=${{ env.BACKEND_IMAGE }}:${{ steps.tag.outputs.tag }}
+          kubectl -n governance-staging set image deployment/web \
+            web=${{ env.FRONTEND_IMAGE }}:${{ steps.tag.outputs.tag }}
+
+      - name: Wait for rollout
+        run: |
+          kubectl -n governance-staging rollout status deployment/api --timeout=180s
+          kubectl -n governance-staging rollout status deployment/web --timeout=180s
+
+  # ---------------------------------------------------------------------------
+  # SMOKE TESTS  — verify staging is healthy before allowing production.
+  # ---------------------------------------------------------------------------
+  smoke-tests:
+    name: Smoke tests (staging)
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    env:
+      STAGING_URL: https://staging.governance.example.com
+    steps:
+      - name: API health check
+        run: |
+          for i in $(seq 1 10); do
+            if curl -fsS "${STAGING_URL}/api/v1/health" >/dev/null; then
+              echo "API healthy"; exit 0
+            fi
+            echo "Attempt $i failed; retrying in 10s..."; sleep 10
+          done
+          echo "Staging API did not become healthy"; exit 1
+
+      - name: Frontend reachable
+        run: curl -fsS "${STAGING_URL}/" >/dev/null
+
+  # ---------------------------------------------------------------------------
+  # PRODUCTION  — requires manual approval via the `production` Environment.
+  #   * After a push to main: runs once smoke tests pass, then PAUSES for an
+  #     approver before touching prod.
+  #   * Via workflow_dispatch: deploys the supplied (or current) SHA on approval.
+  # ---------------------------------------------------------------------------
+  deploy-production:
+    name: Deploy to production
+    needs: smoke-tests
+    # On manual dispatch there is no staging/smoke run, so allow that path too.
+    if: ${{ always() && (needs.smoke-tests.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: production           # <- required reviewers configured here = approval gate
+      url: https://governance.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve image tag
+        id: tag
+        run: |
+          TAG="${{ inputs.image_tag }}"
+          if [ -z "$TAG" ]; then TAG="sha-${{ github.sha }}"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Configure kubectl
+        uses: azure/k8s-set-context@v4
+        with:
+          method: kubeconfig
+          kubeconfig: ${{ secrets.PRODUCTION_KUBECONFIG }}
+
+      - name: Roll out new images
+        run: |
+          kubectl -n governance-prod set image deployment/api \
+            api=${{ env.BACKEND_IMAGE }}:${{ steps.tag.outputs.tag }}
+          kubectl -n governance-prod set image deployment/web \
+            web=${{ env.FRONTEND_IMAGE }}:${{ steps.tag.outputs.tag }}
+
+      - name: Wait for rollout
+        run: |
+          kubectl -n governance-prod rollout status deployment/api --timeout=300s
+          kubectl -n governance-prod rollout status deployment/web --timeout=300s
+
+      - name: Verify production health
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS "https://governance.example.com/api/v1/health" >/dev/null; then
+              echo "Production healthy"; exit 0
+            fi
+            echo "Health attempt $i failed; retrying in 10s..."; sleep 10
+          done
+          echo "Production health check failed"; exit 1
+
+      # Auto-rollback if health verification (or any prior step) failed.
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "Deployment failed — rolling back to previous revision."
+          kubectl -n governance-prod rollout undo deployment/api
+          kubectl -n governance-prod rollout undo deployment/web
